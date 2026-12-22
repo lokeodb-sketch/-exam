@@ -115,6 +115,7 @@ def network(r, p, n, addr):
             y += f"""  tunnels:
     gre27:
       mode: gre
+      ttl: 64
       local: {addr[local].ip}
       remote: {addr[remote].ip}
       addresses: [{addr[tun]}]
@@ -148,7 +149,8 @@ if [[ "$detail" != *"v{tag}@{parent}:"* || "$detail" != *" id {tag} "* ]]; then
 fi
 """
     attempts = 30 if n == 9 else 10
-    ready = [f'ip -o -4 addr show dev v{tag} | grep -F " inet {addr[key]} " >/dev/null'
+    # NetworkManager can create the VLAN asynchronously after netplan apply.
+    ready = [f'ip -o -4 addr show dev v{tag} 2>/dev/null | grep -F " inet {addr[key]} " >/dev/null'
              for tag,key in tags.items()]
     ready.append(f'[[ -z "$(ip -o -4 addr show dev {parent} scope global)" ]]')
     if r in ACCESS:
@@ -158,7 +160,7 @@ fi
     condition = " &&\n       ".join(ready)
     hint = ("Проверь DHCP на HQ-RTR и MAC v200 из пункта 4." if n == 9 else
             "Проверь привязку адаптеров и активные сетевые профили Ubuntu.")
-    return checks+f"""ready=no
+    return f"""ready=no
 for ((i=0; i<{attempts}; i++)); do
     if {condition}; then
         ready=yes
@@ -172,7 +174,7 @@ if [[ "$ready" != yes ]]; then
     echo "Настройки применены, но IPv4 или маршрут не совпадает. {hint}"
     exit 1
 fi
-"""
+"""+checks
 
 
 def configure_network(r,p,n,addr):
@@ -273,6 +275,7 @@ def ospf(r,p,addr):
 grep -q '^ospfd=' /etc/frr/daemons
 sed -i 's/^ospfd=.*/ospfd=yes/' /etc/frr/daemons
 """ + put("/etc/frr/frr.conf",cfg,"640").replace("'END_KIM'","END_KIM")+"""chown frr:frr /etc/frr/frr.conf
+systemctl enable frr
 systemctl restart frr
 systemctl is-active frr
 sleep 3
