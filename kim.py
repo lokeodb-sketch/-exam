@@ -1,0 +1,623 @@
+#!/usr/bin/env python3
+"""КИМ 09.02.06-1-2027. Только для выделенных учебных ВМ."""
+import argparse
+import json
+from ipaddress import IPv4Interface, IPv4Network
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+ISP, H, B, F, S, C, R, W = ROLES = "isp hq-rtr br-rtr br-fw hq-srv hq-cli br-srv hq-sw".split()
+PORTS = dict(zip(ROLES, ["internet hq br", "isp trunk", "isp fw", "rtr srv",
+                         "lan", "lan", "lan", "trunk srv cli"]))
+STEPS = {1: ROLES[:-1], 2: [ISP], 3: [S,R,H,B], 4: [W,H], 5: [S,R],
+         6: [H,B], 7: [H,B,F], 8: [H,B], 9: [H,C], 10: [S], 11: ROLES[:-1]}
+DOMAIN = "au-team.irpo"
+SEGMENTS = [
+    ("docker", "wanH", "172.16.1.0/28"),
+    ("web", "wanB", "172.16.2.0/28"),
+    (H, S, "192.168.10.0/27"),
+    ("gwC", C, "192.168.20.0/28"),
+    ("mgmt", W, "192.168.30.0/29"),
+    (B, "fw", "192.168.50.0/30"),
+    (F, R, "192.168.40.0/28"),
+    ("greH", "greB", "10.10.10.0/30"),
+]
+LABEL = {"docker":"ISP к HQ-RTR (docker)", "web":"ISP к BR-RTR (web)",
+         "wanH":"HQ-RTR к ISP", "wanB":"BR-RTR к ISP",
+         H:"HQ-RTR, шлюз VLAN 100", "gwC":"HQ-RTR, шлюз VLAN 200",
+         "mgmt":"HQ-RTR, шлюз VLAN 999", W:"HQ-SW, VLAN 999",
+         B:"BR-RTR к BR-FW", "fw":"BR-FW к BR-RTR", F:"BR-FW, шлюз BR-SRV",
+         S:"HQ-SRV (DNS)", C:"HQ-CLI", R:"BR-SRV",
+         "greH":"GRE на HQ-RTR", "greB":"GRE на BR-RTR"}
+DNS_NAMES = (H,B,F,S,C,R,"docker","web")
+DEFAULTS = {key: IPv4Interface(f"{net[i]}/{net.prefixlen}")
+            for a,b,subnet in SEGMENTS for net in [IPv4Network(subnet)]
+            for i,key in enumerate((a,b),1)}
+PRIVATE = tuple(map(IPv4Network, ("10.0.0.0/8","172.16.0.0/12","192.168.0.0/16")))
+
+
+def fail(msg):
+    raise SystemExit(msg)
+
+
+def put(path, data, mode="600"):
+    return f"""tmp=$(mktemp {path}.XXXXXX)
+cat > "$tmp" <<'END_KIM'
+{data.strip()}
+END_KIM
+chmod {mode} "$tmp"
+mv -f "$tmp" {path}
+"""
+
+
+def service(name, command, oneshot=False):
+    opts = "Type=oneshot\nRemainAfterExit=yes" if oneshot else "Restart=on-failure"
+    unit = f"""[Unit]
+After=network-online.target
+Wants=network-online.target
+[Service]
+{opts}
+ExecStart={command}
+[Install]
+WantedBy=multi-user.target"""
+    return put("/etc/systemd/system/"+name+".service",unit,"644")+f"""systemctl daemon-reload
+systemctl enable {name}
+systemctl restart {name}
+systemctl is-active {name}
+"""
+
+
+def network(r, p, n, addr):
+    def link(dev, addr, gw=None):
+        out = f"    {dev}:\n      addresses: [{addr}]\n"
+        if gw:
+            out += f"""      routes:
+        - to: default
+          via: {gw}
+      nameservers:
+        addresses: [77.88.8.8]
+"""
+        return out
+    renderer = "NetworkManager" if r == C else "networkd"
+    y = f"network:\n  version: 2\n  renderer: {renderer}\n  ethernets:\n"
+    if r == ISP:
+        y += f"    {p[0]}:\n      dhcp4: true\n" if n == 2 else f"    {p[0]}: {{}}\n"
+        y += link(p[1],addr["docker"])+link(p[2],addr["web"])
+    elif r in (H,B):
+        local,remote,gw,tun = (("wanH","wanB","docker","greH") if r == H
+                               else ("wanB","wanH","web","greB"))
+        y += link(p[0],addr[local],addr[gw].ip)
+        if r == H:
+            y += f"    {p[1]}: {{}}\n"
+            if n >= 4:
+                y += "  vlans:\n"
+                for tag, key in [(100,H),(200,"gwC"),(999,"mgmt")]:
+                    y += f"    v{tag}:\n      id: {tag}\n      link: {p[1]}\n      addresses: [{addr[key]}]\n"
+        else:
+            y += link(p[1],addr[B])
+        if n == 6:
+            y += f"""  tunnels:
+    gre27:
+      mode: gre
+      local: {addr[local].ip}
+      remote: {addr[remote].ip}
+      addresses: [{addr[tun]}]
+      mtu: 1476
+"""
+    elif r == F:
+        y += link(p[0],addr["fw"],addr[B].ip)+link(p[1],addr[F])
+    elif r == W:
+        y += "".join(f"    {dev}: {{}}\n" for dev in p)+"  vlans:\n"
+        for tag in [100,200,999]:
+            y += f"    v{tag}:\n      id: {tag}\n      link: {p[0]}\n"
+        y += f"""  bridges:
+    br100:
+      interfaces: [v100, {p[1]}]
+    br200:
+      interfaces: [v200, {p[2]}]
+    br999:
+      interfaces: [v999]
+      addresses: [{addr[W]}]
+"""
+    elif r == C and n == 9:
+        y += f"    {p[0]}:\n      dhcp4: true\n"
+    else:
+        y += link(p[0],addr[r],addr[{S:H,C:"gwC",R:F}[r]].ip)
+    return y
+
+
+def configure_network(r,p,n,addr):
+    # A complete replacement is intentional only on a fresh isolated VM.
+    out = """command -v netplan
+mkdir -p "$backup/netplan"
+cp -a /etc/netplan/. "$backup/netplan/"
+shopt -s nullglob
+mkdir -p "$backup/previous"
+for file in /etc/netplan/*.yaml; do mv "$file" "$backup/previous/"; done
+"""
+    out += put("/etc/netplan/90-kim.yaml",network(r,p,n,addr))
+    out += """if ! netplan generate || ! netplan apply; then
+    mv /etc/netplan/90-kim.yaml "$backup/failed.yaml"
+    cp -a "$backup/netplan/." /etc/netplan/
+    netplan apply
+    exit 1
+fi
+ip -br -4 addr
+ip route
+"""
+    if r in (ISP,H,B,F):
+        out += put("/etc/sysctl.d/90-kim.conf","net.ipv4.ip_forward=1")
+        out += "sysctl -p /etc/sysctl.d/90-kim.conf\n"
+    return out
+
+
+def nat(r,wan,addr):
+    keys = {ISP:["docker","web"], H:[H,"gwC","mgmt"], B:[F,B]}[r]
+    script = "#!/bin/bash\nset -eu\n"
+    for key in keys:
+        src = addr[key].network
+        args = f"POSTROUTING -s {src} -o {wan} -j MASQUERADE"
+        script += f"iptables -t nat -C {args} 2>/dev/null || iptables -t nat -A {args}\n"
+    return ("command -v iptables\n"+put("/usr/local/sbin/kim-nat",script,"700")
+            +service("kim-nat","/usr/local/sbin/kim-nat",True)+"iptables -t nat -S\n")
+
+
+def account(r):
+    user = "sshuser" if r in (S,R) else "net_admin"
+    uid = " -u 2027" if user == "sshuser" else ""
+    out = f"""command -v visudo
+if ! id {user} >/dev/null 2>&1; then
+    useradd -m -s /bin/bash{uid} {user}
+fi
+"""
+    if uid:
+        out += '[[ $(id -u sshuser) == 2027 ]] || { echo "UID не совпадает"; exit 1; }\n'
+    return out + f"""printf '%s:%s\\n' {user} "$secret" | chpasswd
+echo '{user} ALL=(ALL:ALL) NOPASSWD: ALL' > "$backup/sudo.new"
+visudo -cf "$backup/sudo.new"
+install -m 440 "$backup/sudo.new" /etc/sudoers.d/90-kim
+id {user}
+sudo -u {user} sudo -n id
+"""
+
+
+def ssh(port):
+    return """id sshuser
+command -v sshd
+mkdir -p /run/sshd
+""" + put("/etc/issue.kim","Authorized access only","644")+put("/etc/ssh/sshd_config.d/00-kim.conf",f"""Port {port}
+AllowUsers sshuser
+MaxAuthTries 2
+Banner /etc/issue.kim
+PasswordAuthentication yes
+PermitRootLogin no""")+f"""sshd -t
+sshd -T | grep -E '^(port|allowusers|maxauthtries|banner|passwordauthentication) '
+[[ $(sshd -T | grep '^port ') == 'port {port}' ]]
+[[ $(sshd -T | grep '^allowusers ') == 'allowusers sshuser' ]]
+if systemctl is-active --quiet ssh.socket || systemctl is-enabled --quiet ssh.socket; then
+    systemctl disable --now ssh.socket
+fi
+systemctl daemon-reload
+systemctl enable ssh.service
+systemctl restart ssh.service
+ss -lnt 'sport = :{port}' | grep ':{port} '
+"""
+
+
+def ospf(r,p,addr):
+    cfg = "frr defaults traditional\nhostname "+r+"\nservice integrated-vtysh-config\n"
+    if r != F:
+        cfg += """interface gre27
+ ip ospf area 0.0.0.0
+ ip ospf network point-to-point
+ ip ospf authentication message-digest
+ ip ospf message-digest-key 1 md5 $secret
+!
+"""
+    if r in (B,F):
+        cfg += f"interface {p[1] if r == B else p[0]}\n ip ospf area 0.0.0.0\n!\n"
+    passive = ["v100","v200","v999"] if r == H else ([p[1]] if r == F else [])
+    for dev in passive:
+        cfg += f"interface {dev}\n ip ospf area 0.0.0.0\n ip ospf passive\n!\n"
+    cfg += f"router ospf\n ospf router-id {addr[r].ip}\n!\n"
+    return """command -v vtysh
+grep -q '^ospfd=' /etc/frr/daemons
+sed -i 's/^ospfd=.*/ospfd=yes/' /etc/frr/daemons
+""" + put("/etc/frr/frr.conf",cfg,"640").replace("'END_KIM'","END_KIM")+"""chown frr:frr /etc/frr/frr.conf
+systemctl restart frr
+systemctl is-active frr
+sleep 3
+vtysh -c 'show ip ospf neighbor'
+vtysh -c 'show ip route ospf'
+"""
+
+
+def dhcp_ranges(addr):
+    net = addr["gwC"].network
+    start = net[1]
+    for stop in sorted([addr["gwC"].ip,addr[C].ip,net.broadcast_address]):
+        if start < stop:
+            yield f"dhcp-range={start},{stop-1},{net.netmask},8h"
+        start = stop+1
+
+
+def dnsmasq(n,mac,addr):
+    if n == 9:
+        ranges = "\n".join(dhcp_ranges(addr))
+        if not ranges:
+            fail("Для DHCP нужна более крупная подсеть")
+        cfg = f"""port=0
+interface=v200
+bind-interfaces
+dhcp-authoritative
+{ranges}
+dhcp-host={mac},{addr[C].ip},hq-cli
+dhcp-option=3,{addr["gwC"].ip}
+dhcp-option=6,{addr[S].ip}
+dhcp-option=15,{DOMAIN}"""
+    else:
+        cfg = f"""listen-address={addr[S].ip}
+bind-interfaces
+no-resolv
+no-hosts
+local=/{DOMAIN}/
+server=77.88.8.8
+"""
+        for name in DNS_NAMES:
+            ip = addr[name].ip
+            cfg += f"host-record={name}.{DOMAIN},{ip}\n" if name in (S,R) else f"address=/{name}.{DOMAIN}/{ip}\n"
+    file = f"/etc/kim{n}.conf"
+    return ("command -v dnsmasq\n"+put(file,cfg,"644")+f"dnsmasq --test -C {file}\n"
+            +service(f"kim{n}",f"/usr/sbin/dnsmasq -k -C {file}")+"ss -lun\n")
+
+
+def build(r,n,p,mac,zone,addr=DEFAULTS,port=2027):
+    if r not in STEPS.get(n,[]):
+        fail("Эта машина не участвует в пункте")
+    if n == 1 or (n == 9 and r == C) or n in (2,4,6):
+        out = configure_network(r,p,n,addr)
+        if n == 1:
+            host = r+"."+DOMAIN
+            out += f"""hostnamectl set-hostname {host}
+sed -i '/^127\\.0\\.1\\.1[[:space:]]/d' /etc/hosts
+echo '127.0.1.1 {host} {r}' >> /etc/hosts
+hostname -f
+"""
+        if n == 2:
+            out += nat(r,p[0],addr)
+        return out
+    if n == 3:
+        return account(r)
+    if n == 5:
+        return ssh(port)
+    if n == 7:
+        return ospf(r,p,addr)
+    if n == 8:
+        return nat(r,p[0],addr)
+    if n in (9,10):
+        return dnsmasq(n,mac,addr)
+    return f"timedatectl set-timezone {zone}\ntimedatectl\n"
+
+
+
+TITLES = ["", "Имена и IPv4", "Интернет на ISP", "Пользователи",
+          "VLAN", "SSH", "GRE", "OSPF", "NAT офисов", "DHCP", "DNS", "Часовой пояс"]
+WIRES = {ISP:["интернет","HQ-RTR","BR-RTR"], H:["ISP","HQ-SW (транк)"],
+         B:["ISP","BR-FW"], F:["BR-RTR","BR-SRV"], W:["HQ-RTR","HQ-SRV","HQ-CLI"],
+         S:["HQ-SW"], C:["HQ-SW"], R:["BR-FW"]}
+FIELDS = {
+    (ISP,1): ("docker","web"), (H,1): ("docker","wanH"), (B,1): ("web","wanB",B),
+    (F,1): (B,"fw",F), (S,1): (H,S), (C,1): ("gwC",C), (R,1): (F,R),
+    (W,4): (W,), (H,4): (H,"gwC","mgmt"),
+    (H,6): ("wanB","greH"), (B,6): ("wanH","greB"),
+    (B,8): (F,), (H,9): (C,S), (S,10): (B,F,C,R,"docker","web"),
+}
+STATE = Path("/root/.kim27-menu.json")
+SAVED = Path("/root/.kim27-ports")
+PROGRESS = Path("/root/.kim27-step")
+
+
+def ask(label,default="",valid=bool):
+    while True:
+        prompt = label+(f" [{default}]" if default != "" else "")+" > "
+        ans = input(prompt).strip() or str(default)
+        if valid(ans):
+            return ans
+        print("Проверь ввод и попробуй ещё раз.")
+
+
+def choose(label, items, names, default=""):
+    for key in items:
+        print(f"  {key:2}  {names[key]}")
+    return int(ask(label,default,lambda v:v in {str(k) for k in items}))
+
+
+def needs_ports(r,n):
+    return n in (1,2,4,6,8) or (n == 7 and r != H) or (n == 9 and r == C)
+
+
+def port_num(value):
+    if not re.fullmatch(r"[0-9]{1,5}",str(value)) or not 1 <= int(value) <= 65535:
+        raise ValueError("Порт должен быть от 1 до 65535")
+    return int(value)
+
+
+def parse_address(key, text, known):
+    value = IPv4Interface(text)
+    net = value.network
+    if not any(net.subnet_of(block) for block in PRIVATE):
+        raise ValueError("Нужен частный IPv4 из 10/8, 172.16/12 или 192.168/16")
+    if net.prefixlen > 30 or value.ip in (net.network_address,net.broadcast_address):
+        raise ValueError("Укажи адрес устройства, без адреса сети или broadcast. Маска до /30")
+    if key in (C,"gwC") and net.prefixlen > 29:
+        raise ValueError("Для DHCP нужны адреса кроме шлюза и клиента. Укажи /29 или крупнее")
+    for a,b,_ in SEGMENTS:
+        if key in (a,b):
+            pair = (a,b)
+            break
+    for other,v in known.items():
+        if other == key:
+            continue
+        if value.ip == v.ip:
+            raise ValueError("Этот IP уже занят: "+LABEL[other])
+        if other in pair and net != v.network:
+            raise ValueError(f"Нужна общая подсеть с {LABEL[other]} ({v.network})")
+        if other not in pair and net.overlaps(v.network):
+            raise ValueError(f"Подсеть пересекается с {LABEL[other]} ({v.network})")
+    return value
+
+
+def suggested(key,known):
+    if key in known:
+        return known[key]
+    for a,b,_ in SEGMENTS:
+        if key in (a,b):
+            peer = known.get(b if key == a else a)
+            if peer:
+                idx = 1 if key == a else 2
+                net = peer.network
+                ip = net[idx] if net[idx] != peer.ip else net[3-idx]
+                return IPv4Interface(f"{ip}/{net.prefixlen}")
+    return DEFAULTS[key]
+
+
+def addresses(r,n,known):
+    keys = FIELDS.get((r,n),())
+    if not keys:
+        return known
+    print("Вводи IP устройства с маской, например 172.16.5.1/28.")
+    print("Если вводишь только IP, останется маска из скобок.")
+    while True:
+        updated = {k:v for k,v in known.items() if k not in keys}
+        for key in keys:
+            hint = known.get(key) or suggested(key,updated)
+            while True:
+                answer = ask(LABEL[key],hint)
+                if "/" not in answer:
+                    answer += f"/{hint.network.prefixlen}"
+                try:
+                    updated[key] = parse_address(key,answer,updated)
+                    break
+                except ValueError as exc:
+                    print(exc)
+                    if input("Enter — исправить IP, 0 — заново весь пункт > ").strip()=="0":
+                        break
+            if key not in updated:
+                break
+        else:
+            return updated
+
+
+def read_state():
+    if sys.platform != "linux" or os.geteuid() != 0:
+        return {}
+    if STATE.exists():
+        return json.loads(STATE.read_text(encoding="utf-8"))
+    if SAVED.exists():
+        role,*ports = SAVED.read_text().split()
+        last = int(PROGRESS.read_text()) if PROGRESS.exists() else 0
+        return dict(role=role,ports=ports,step=last,
+                    ip={k:str(DEFAULTS[k]) for (r,n),keys in FIELDS.items()
+                        if r == role and n <= last for k in keys})
+    return {}
+
+
+def write_state(r,n,p,known,port,mac,zone):
+    data = dict(role=r,step=n,ports=p,ip={k:str(v) for k,v in known.items()},
+                port=port,mac=mac,zone=zone)
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data)+"\n",encoding="utf-8")
+    tmp.chmod(0o600)
+    tmp.replace(STATE)
+
+
+def wizard(state):
+    print("\nКИМ 2027 · Enter оставляет значение в скобках. Ctrl+C — выход.")
+    if state:
+        r = state["role"]
+        print("Машина:",r.upper()," · последний выполненный пункт:",state["step"])
+    else:
+        roles = {i:r.upper() for i,r in enumerate(ROLES,1)}
+        r = ROLES[choose("Номер машины",roles,roles)-1]
+    steps = [k for k in STEPS if r in STEPS[k]]
+    last = state.get("step",0)
+    nxt = next((k for k in steps if k > last),steps[-1])
+    print("Задания для",r.upper())
+    n = choose("Номер пункта",steps,TITLES,nxt)
+    ports = []
+    if needs_ports(r,n):
+        if state:
+            ports = state["ports"]
+            print("Адаптеры:",dict(zip(WIRES[r],ports)))
+        else:
+            import shutil
+            if shutil.which("ip"):
+                subprocess.run(["ip","-br","link"])
+            print("Введи имена интерфейсов по MAC в VMware, например ens33.")
+            for wire in WIRES[r]:
+                ports.append(ask("Адаптер к "+wire,"",
+                                 lambda v:v not in ports and bool(re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]{0,14}",v))))
+    return argparse.Namespace(role=r,step=n,ports=ports,zone=None,mac=None,apply=False)
+
+
+def menu_options(args,state,known,port):
+    r,n = args.role,args.step
+    known = addresses(r,n,known)
+    if n == 5:
+        while True:
+            try:
+                port = port_num(ask("Порт SSH по заданию",port))
+                break
+            except ValueError as exc:
+                print(exc)
+    if n == 9 and r == H:
+        args.mac = ask("MAC с HQ-CLI (ip -br link)",state.get("mac") or "",
+                       lambda s:bool(re.fullmatch(r"(?:[a-fA-F0-9]{2}:){5}[a-fA-F0-9]{2}",s)))
+    if n == 11:
+        args.zone = ask("Часовой пояс",state.get("zone") or "Europe/Moscow")
+    print(f"\n{r.upper()} · {n}. {TITLES[n]}")
+    for k,v in known.items():
+        print(f"  {LABEL[k]}  {v}")
+    if n == 5:
+        print("  SSH",port)
+    if args.mac or args.zone:
+        print(" ",args.mac or args.zone)
+    print("Enter — только показать команды. 1 — перейти к применению. 0 — выйти.")
+    action = ask("Действие","просмотр",lambda v:v in ("просмотр","1","0"))
+    if action=="0":
+        raise SystemExit(0)
+    args.apply = action=="1"
+    return known,port
+
+
+def main():
+    if sys.argv[1:] == ["check"]:
+        import shutil
+        print(Path("/etc/os-release").read_text() if Path("/etc/os-release").exists() else sys.platform)
+        for cmd in ["netplan","ip","systemctl","sudo","iptables","vtysh","dnsmasq","sshd","dig","nmcli"]:
+            print(cmd,shutil.which(cmd) or "нет в PATH")
+        if shutil.which("ip"):
+            subprocess.run(["ip","-br","link"])
+            subprocess.run(["ip","-br","addr"])
+            subprocess.run(["ip","route"])
+        return
+    parser = argparse.ArgumentParser(description="Запусти без аргументов для меню. В командном режиме без --apply доступен только просмотр.")
+    parser.add_argument("step",type=int,choices=STEPS)
+    parser.add_argument("role",type=str.lower,choices=ROLES)
+    parser.add_argument("ports",nargs="*",help="интерфейсы в порядке из README")
+    parser.add_argument("--mac",help="MAC клиента для пункта 9 на HQ-RTR")
+    parser.add_argument("--zone",help="часовой пояс для пункта 11")
+    parser.add_argument("--apply",action="store_true")
+    interactive = len(sys.argv)==1
+    state = read_state()
+    args = wizard(state) if interactive else parser.parse_args()
+    r,n = args.role,args.step
+    if state and state["role"] != r:
+        fail("На этой машине уже выбрана роль "+state["role"])
+    known = {}
+    for key,text in state.get("ip",{}).items():
+        known[key] = parse_address(key,text,known)
+    port = port_num(state.get("port",2027))
+    if interactive:
+        known,port = menu_options(args,state,known,port)
+    elif args.apply:
+        for key in FIELDS.get((r,n),()):
+            if key not in known:
+                if any(v != DEFAULTS[k] for k,v in known.items()):
+                    fail("Использован свой вариант. Запусти sudo python3 kim.py без аргументов.")
+                known[key] = parse_address(key,str(DEFAULTS[key]),known)
+    if r not in STEPS[n]:
+        fail("Пункт для машин: "+" ".join(STEPS[n]))
+    need_ports = needs_ports(r,n)
+    p = args.ports
+    if need_ports:
+        if len(p) != len(PORTS[r].split()) or len(set(p)) != len(p):
+            fail("Укажите разные интерфейсы: "+PORTS[r])
+        for dev in p:
+            if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]{0,14}",dev) or dev in (
+                    "lo","gre27","v100","v200","v999","br100","br200","br999","null","yes","no","true","false","on","off"):
+                fail("Недопустимый интерфейс: "+dev)
+    elif p:
+        fail("Этот пункт запускается без интерфейсов")
+    if n == 9 and r == H and not re.fullmatch(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}",args.mac or ""):
+        fail("Нужен --mac с MAC-адресом HQ-CLI")
+    if n == 11 and not re.fullmatch(r"[A-Za-z][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+)*",args.zone or ""):
+        fail("Нужен --zone, например Europe/Moscow")
+    script = """set -euo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
+backup=$(mktemp -d /root/kim-XXXXXXXX)
+echo "Копия конфигураций: $backup"
+for item in /etc/{hostname,hosts,ssh,sudoers.d,frr,sysctl.d,systemd/system,issue.kim,kim9.conf,kim10.conf} /usr/local/sbin/kim-nat; do
+    if [[ -e "$item" ]]; then cp -a --parents "$item" "$backup"; fi
+done
+"""
+    if n == 3 or (n == 7 and r != F):
+        script += r"""read -rs -p "Пароль из КИМ: " secret
+echo
+[[ "$secret" =~ ^[[:alnum:]@._!+-]{1,16}$ ]] || { echo "Проверьте пароль"; exit 1; }
+"""
+    required = {key for (role,num),keys in FIELDS.items() if role==r and num<=n for key in keys}
+    if args.apply and not required.issubset(known):
+        fail("Не хватает адресов из предыдущих пунктов. Сначала выполни их на этой ВМ.")
+    if interactive and not args.apply and not required.issubset(known):
+        print("Для пропущенных пунктов в примере взяты IP из КИМ.")
+    addr = known if args.apply else {**DEFAULTS,**known}
+    script += build(r,n,p,args.mac,args.zone,addr,port)
+    if not args.apply:
+        print(script)
+        return
+    if sys.platform != "linux" or os.geteuid() != 0:
+        fail("Применение только на Ubuntu с sudo")
+    if not re.search(r'^ID="?ubuntu"?$',Path("/etc/os-release").read_text(),re.M):
+        fail("Требуется Ubuntu с Netplan и systemd")
+    if not Path("/run/systemd/system").is_dir() or not sys.stdin.isatty() or os.getenv("SSH_CONNECTION") or os.getenv("SSH_TTY"):
+        fail("Запускайте из локальной консоли VMware")
+    if n == 11 and not Path("/usr/share/zoneinfo",args.zone).is_file():
+        fail("Часовой пояс отсутствует")
+    for dev in p:
+        if not Path("/sys/class/net",dev,"device").exists():
+            fail("Нет физического адаптера ВМ: "+dev)
+    if n != 1 and r != W and not state:
+        fail("Сначала выполните пункт 1")
+    last = state.get("step",0)
+    expected = [k for k in STEPS if r in STEPS[k] and k < n]
+    if last < max(expected,default=0):
+        fail("Сначала выполните предыдущие пункты на этой машине: "+str(expected))
+    if last > n:
+        fail("Возврат к более раннему пункту может стереть настройки. Восстановите снимок.")
+    if state and p and p != state["ports"]:
+        fail("Порядок интерфейсов отличается от исходного: "+" ".join(state["ports"]))
+    subprocess.run(["ip","-br","link"],check=True)
+    print("Пункт",n,r,dict(zip(PORTS[r].split(),p)))
+    if "netplan apply" in script:
+        print("ВНИМАНИЕ: заменяются все YAML в /etc/netplan. Проверьте снимок VMware.")
+    if input("Для применения введите имя роли "+r+": ").strip().lower() != r:
+        fail("Отменено")
+    result = subprocess.run(["/bin/bash","-c",script])
+    if result.returncode:
+        fail("Ошибка. Проверьте вывод и копию в /root/kim-*. Не переходите дальше.")
+    write_state(r,n,p or state["ports"],known,port,args.mac or state.get("mac"),
+                args.zone or state.get("zone"))
+    print("Пункт выполнен на этой ВМ. Проверь результат по README.")
+    if n==1 and r==C:
+        print("Запиши MAC интерфейса",p[0],"для пункта 9 на HQ-RTR.")
+    if n==5:
+        print(f"Проверка с другой ВМ: ssh -p {port} sshuser@{known[r].ip}")
+    later = [k for k in STEPS if k>n and r in STEPS[k]]
+    if later:
+        print("Следующий пункт для этой ВМ:",later[0],TITLES[later[0]])
+        print("Сначала заверши предыдущие пункты на остальных ВМ.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyboardInterrupt,EOFError):
+        fail("\nВвод прерван.")
+    except (ValueError,KeyError,OSError) as exc:
+        fail(f"Проверь данные и настройки ВМ: {exc}")
+
