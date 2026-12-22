@@ -1,6 +1,6 @@
 # КИМ 2027 · Модуль 1 · Семь машин в VMware
 
-[0. Клонирование](#step0) · [Куда нажимать в VMware](#adapters) · [Скачать kim.py](https://raw.githubusercontent.com/lokeodb-sketch/-exam/main/kim.py) · [Подготовка](#setup) · [Схема сети](#network) · [План IP](#ips) · [Отчёт](#report) · [Если что-то пошло не так](#help)
+[Как читать check](#check) · [0. Клонирование](#step0) · [Куда нажимать в VMware](#adapters) · [Скачать kim.py](https://raw.githubusercontent.com/lokeodb-sketch/-exam/main/kim.py) · [Подготовка](#setup) · [Схема сети](#network) · [План IP](#ips) · [Отчёт](#report) · [Если что-то пошло не так](#help)
 
 <a name="packages"></a>
 ## До клонирования — установи пакеты на двух Ubuntu
@@ -38,7 +38,61 @@ wget -O kim-new.py https://raw.githubusercontent.com/lokeodb-sketch/-exam/main/k
 sudo python3 ~/kim.py check
 ```
 
-Команда `check` показывает программы для всех ролей. На сервере проверь `iptables`, `vtysh`, `dnsmasq`, `sshd` и `dig`. На HQ-CLI проверь `nmcli` и `dig`. Рядом с нужной программой должен быть путь к ней. Сообщение «метки исходника нет» до следующего шага нормально.
+<a name="check"></a>
+#### Как понять, что проверка прошла
+
+После `sudo python3 ~/kim.py check` найди **10 строк от `netplan` до `nmcli`**. Ниже два примера вывода. Их вводить не нужно. Скрипт также покажет версию Ubuntu, сетевые адаптеры, адреса и маршруты. Эти данные и пути к программам могут отличаться.
+
+- **Путь** вроде `/usr/bin/dig` означает, что скрипт нашёл программу.
+- **«нет в PATH»** означает, что скрипт её не нашёл. На разных машинах нужны разные программы. Сверься со своим примером.
+
+##### Ubuntu Server без графики — будущий ISP и исходник для пяти копий
+
+```text
+netplan /usr/sbin/netplan
+ip /usr/sbin/ip
+systemctl /usr/bin/systemctl
+sudo /usr/bin/sudo
+iptables /usr/sbin/iptables
+vtysh /usr/bin/vtysh
+dnsmasq /usr/sbin/dnsmasq
+sshd /usr/sbin/sshd
+dig /usr/bin/dig
+nmcli нет в PATH
+```
+
+**Можно продолжать**, если у первых девяти программ есть пути. На сервере допустимо только `nmcli нет в PATH`. Если у `nmcli` тоже есть путь, всё в порядке. Программы для маршрутизаторов и серверов ставим на исходник заранее, чтобы они попали в копии.
+
+##### Ubuntu с графикой — будущая HQ-CLI
+
+```text
+netplan /usr/sbin/netplan
+ip /usr/sbin/ip
+systemctl /usr/bin/systemctl
+sudo /usr/bin/sudo
+iptables /usr/sbin/iptables
+vtysh нет в PATH
+dnsmasq нет в PATH
+sshd нет в PATH
+dig /usr/bin/dig
+nmcli /usr/bin/nmcli
+```
+
+**Можно продолжать**, если есть пути у `netplan`, `ip`, `systemctl`, `sudo`, `dig` и `nmcli`. Для HQ-CLI допустимо «нет в PATH» у `iptables`, `vtysh`, `dnsmasq` и `sshd`. Если эти программы есть, оставь их.
+
+На HQ-CLI для входа на сервер нужен клиент `ssh`. Строка `sshd` относится к серверу SSH. Сам клиент в список `check` не входит. Чтобы проверить его, выполни на HQ-CLI команду ниже. Ожидается путь вроде `/usr/bin/ssh`.
+
+```bash
+command -v ssh
+```
+
+##### Что делать дальше
+
+1. **Нужная программа не найдена или `command -v ssh` ничего не вывела.** Пока оставь NAT. Вернись к [установке пакетов](#packages), повтори обе команды только для этой машины и дождись завершения без ошибок. Затем снова выполни `sudo python3 ~/kim.py check`. Если ошибка осталась на сервере, разберись с ней до клонирования.
+2. **Внизу написано `VMware: метки исходника нет`.** До первого запуска `template` это нормально на обеих машинах. На HQ-CLI метка вообще не нужна.
+3. **Все нужные программы найдены.** Оставь HQ-CLI и переходи к шагу 4 на сервере. После `template` повторная проверка исходника должна показать `VMware: исходник, пропусти пункт 0`.
+
+`check` помогает проверить наличие программ. Работу служб и связь между машинами проверяй после соответствующих заданий.
 
 ### 4. Вернись на сервер без графики
 
