@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """КИМ 09.02.06-1-2027. Только для выделенных учебных ВМ."""
 import argparse
+from contextlib import ExitStack
 import json
 from ipaddress import IPv4Interface, IPv4Network
 import os
@@ -8,6 +9,8 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
+import uuid
 
 ISP, H, B, F, S, C, R = ROLES = "isp hq-rtr br-rtr br-fw hq-srv hq-cli br-srv".split()
 PORTS = dict(zip(ROLES, ["internet hq br", "isp trunk", "isp fw", "rtr srv",
@@ -477,6 +480,180 @@ def write_state(r,n,p,known,port,mac,zone):
     tmp.replace(STATE)
 
 
+def vm_uuid(root):
+    path = root/"sys/class/dmi/id/product_uuid"
+    value = uuid.UUID(path.read_text().strip())
+    if not value.int:
+        fail("VMware не выдал UUID. Проверь настройки копии.")
+    return value.hex
+
+
+def vm_macs(root):
+    macs = []
+    for dev in sorted((root/"sys/class/net").iterdir()):
+        if (dev/"device").exists() and (dev/"address").is_file():
+            macs.append((dev/"address").read_text().strip().lower())
+    if not macs or len(macs)!=len(set(macs)):
+        fail("Проверь сетевые адаптеры VMware и их MAC.")
+    return macs
+
+
+def clone_status(root):
+    parent = root/"root/.kim27-template.json"
+    done = root/"root/.kim27-clone.json"
+    if done.exists():
+        info = json.loads(done.read_text())
+        if info["vm"] != vm_uuid(root):
+            fail("Эта копия сделана с уже подготовленного клона. Используй чистый исходник.")
+        boot = (root/"proc/sys/kernel/random/boot_id").read_text().strip()
+        return "reboot" if info["boot"]==boot else "ready"
+    if not parent.exists():
+        return "unknown"
+    info = json.loads(parent.read_text())
+    if info["vm"]==vm_uuid(root):
+        return "parent"
+    if set(info["macs"]).intersection(vm_macs(root)):
+        fail("MAC совпал с исходной ВМ. Выключи копию и проверь адаптеры в VMware.")
+    return "copy"
+
+
+def check_clean(root):
+    for name in (".kim27-menu.json",".kim27-step",".kim27-ports"):
+        if (root/"root"/name).exists():
+            fail("Есть данные заданий. Возьми снимок до пункта 1. Настройки не сброшены.")
+
+
+def mark_template(root):
+    check_clean(root)
+    if clone_status(root) not in ("unknown","parent"):
+        fail("Шаблон уже скопирован. Используй исходную ВМ.")
+    marker = root/"root/.kim27-template.json"
+    if not marker.exists():
+        info = dict(vm=vm_uuid(root),macs=vm_macs(root))
+        with tempfile.TemporaryDirectory(dir=marker.parent) as tmp:
+            src = Path(tmp)/"source"
+            src.write_text(json.dumps(info))
+            src.chmod(0o600)
+            os.replace(src,marker)
+    print("Исходник отмечен. Выключи его через sudo poweroff и создай все копии.")
+
+
+def prepare_copy(root):
+    check_clean(root)
+    status = clone_status(root)
+    if status not in ("copy","unknown"):
+        fail("Это исходник или уже подготовленная ВМ. Повторная замена отменена.")
+    info = dict(vm=vm_uuid(root),boot=(root/"proc/sys/kernel/random/boot_id").read_text().strip())
+    vm_macs(root)
+    mid = root/"etc/machine-id"
+    dbus = root/"var/lib/dbus/machine-id"
+    ssh = root/"etc/ssh"
+    if mid.is_symlink() or not mid.is_file() or mid.is_mount():
+        fail("Нестандартный /etc/machine-id. Обратись к администратору стенда.")
+    if dbus.is_symlink() and dbus.resolve()!=mid.resolve():
+        fail("Неизвестная ссылка D-Bus. Проверь настройки образа.")
+    if ssh.is_symlink() or list(ssh.glob("ssh_host_*-cert.pub")):
+        fail("Нестандартные ключи или сертификаты сервера. Нужна проверка администратора.")
+    pairs = []
+    for host in sorted(ssh.glob("ssh_host_*_key")):
+        alg = host.name[len("ssh_host_"):-len("_key")]
+        if alg not in ("ed25519","ecdsa","rsa"):
+            fail("Нестандартный тип ключа SSH. Остановлено до изменений.")
+        pairs.append((host,alg))
+    new_id = uuid.uuid4().hex+"\n"
+    if new_id.strip()==mid.read_text().strip():
+        fail("Не удалось создать уникальный machine-id.")
+    with ExitStack() as stack:
+        # Stage each file on the same filesystem as its destination.
+        changes = []
+        def stage(dst):
+            if dst.is_symlink() or (dst.exists() and not dst.is_file()):
+                fail("Необычный тип файла: "+str(dst))
+            tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=dst.parent)))
+            src = tmp/dst.name
+            old = tmp/"previous"
+            if dst.exists():
+                os.link(dst,old)
+            changes.append((src,dst,old))
+            return src
+
+        for host,alg in pairs:
+            key = stage(host)
+            pub = stage(host.with_suffix(".pub"))
+            subprocess.run(["ssh-keygen","-q","-t",alg,"-N","","-f",str(key)],check=True)
+            generated = key.with_suffix(".pub")
+            os.replace(generated,pub)
+            key.chmod(0o600)
+            pub.chmod(0o644)
+            subprocess.run(["ssh-keygen","-lf",str(pub)],stdout=subprocess.DEVNULL,check=True)
+        for dst in [mid]+([dbus] if dbus.exists() and not dbus.is_symlink() else []):
+            src = stage(dst)
+            src.write_text(new_id)
+            src.chmod(0o644)
+        marker = stage(root/"root/.kim27-clone.json")
+        marker.write_text(json.dumps(info))
+        marker.chmod(0o600)
+        installed = []
+        try:
+            for src,dst,old in changes:
+                os.replace(src,dst)
+                installed.append((dst,old))
+            if mid.read_text()!=new_id or (dbus.exists() and dbus.read_text()!=new_id):
+                fail("Не удалось проверить machine-id.")
+        except BaseException:
+            for dst,old in reversed(installed):
+                if old.exists():
+                    os.replace(old,dst)
+                else:
+                    dst.unlink()
+            raise
+    print("Копия подготовлена. Обновлён machine-id. Пар ключей SSH обновлено:",len(pairs))
+    print("Сейчас выполни sudo reboot. После перезагрузки снова запусти sudo python3 ~/kim.py.")
+
+
+def require_vm_console():
+    if sys.platform!="linux" or os.geteuid()!=0 or not sys.stdin.isatty():
+        fail("Запусти с sudo из консоли Ubuntu в VMware.")
+    if os.getenv("SSH_CONNECTION") or os.getenv("SSH_TTY"):
+        fail("Используй только локальную консоль ВМ.")
+    if not re.search(r'^ID="?ubuntu"?$',Path("/etc/os-release").read_text(),re.M):
+        fail("Подготовка предусмотрена только для Ubuntu.")
+    if "vmware" not in Path("/sys/class/dmi/id/sys_vendor").read_text().lower():
+        fail("VMware не обнаружена. Подготовка отменена.")
+
+
+def clone_menu(state,interactive,apply):
+    print("0. Только для новой серверной копии VMware до назначения роли.")
+    print("Будут заменены machine-id и стандартные ключи хоста SSH, если они есть.")
+    print("Пользовательские ключи, пароли, IP и роль не изменяются. Затем понадобится sudo reboot.")
+    if state:
+        fail("Задания уже начаты. Не подготавливай эту ВМ повторно.")
+    if interactive:
+        apply = ask("1 — подготовить копию, Enter — выйти","выход",
+                    lambda v:v in ("1","выход"))=="1"
+    if not apply:
+        return
+    require_vm_console()
+    root = Path("/")
+    status = clone_status(root)
+    if status=="parent":
+        fail("Это исходник. Пропусти пункт 0.")
+    if status=="reboot":
+        fail("Копия уже подготовлена. Выполни sudo reboot.")
+    if status=="ready":
+        print("Копия уже подготовлена. Переходи к пункту 1.")
+        return
+    subprocess.run(["ip","-br","link"],check=True)
+    if status=="unknown":
+        print("Метки template нет. Отличить исходник от копии автоматически невозможно.")
+    else:
+        print("UUID и MAC отличаются от исходника.")
+    if input("Убедись, что это свежая копия со снимком. Для замены введи CLONE > ").strip()!="CLONE":
+        fail("Отменено.")
+    prepare_copy(root)
+
+
+
 def wizard(state):
     print("\nКИМ 2027 · 7 ВМ · Общий сегмент HQ-NET")
     print("Enter оставляет значение в скобках. Ctrl+C — выход.")
@@ -484,8 +661,12 @@ def wizard(state):
         r = state["role"]
         print("Машина:",r.upper()," · последний выполненный пункт:",state["step"])
     else:
-        roles = {i:r.upper() for i,r in enumerate(ROLES,1)}
-        r = ROLES[choose("Номер машины",roles,roles)-1]
+        roles = {0:"Подготовка новой серверной копии VMware"}
+        roles.update({i:r.upper() for i,r in enumerate(ROLES,1)})
+        choice = choose("0 для копии или номер машины",roles,roles)
+        if choice==0:
+            return argparse.Namespace(step=0,apply=False)
+        r = ROLES[choice-1]
     steps = [k for k in STEPS if r in STEPS[k]]
     last = state.get("step",0)
     nxt = next((k for k in steps if k > last),steps[-1])
@@ -546,6 +727,12 @@ def menu_options(args,state,known,port):
 
 
 def main():
+    if sys.argv[1:] == ["template"]:
+        require_vm_console()
+        mark_template(Path("/"))
+        return
+    if sys.argv[1:] in (["0"],["0","--apply"]):
+        return clone_menu(read_state(),False,"--apply" in sys.argv)
     if sys.argv[1:] == ["check"]:
         import shutil
         print(Path("/etc/os-release").read_text() if Path("/etc/os-release").exists() else sys.platform)
@@ -555,6 +742,10 @@ def main():
             subprocess.run(["ip","-br","link"])
             subprocess.run(["ip","-br","addr"])
             subprocess.run(["ip","route"])
+        if sys.platform=="linux" and os.geteuid()==0:
+            print("VMware:",{"parent":"исходник, пропусти пункт 0",
+                  "unknown":"метки исходника нет","ready":"копия подготовлена",
+                  "copy":"новая копия, выполни пункт 0","reboot":"выполни sudo reboot"}[clone_status(Path("/"))])
         return
     parser = argparse.ArgumentParser(description="Запусти без аргументов для меню. В командном режиме без --apply доступен только просмотр.")
     parser.add_argument("step",type=int,choices=STEPS)
@@ -570,6 +761,8 @@ def main():
     if state.get("role") in ACCESS and state.get("step",0)>=4 and state.get("layout")!="hq-net":
         fail("На этой ВМ уже применена прежняя схема VLAN. Верни снимок до пункта 4.")
     args = wizard(state) if interactive else parser.parse_args()
+    if args.step==0:
+        return clone_menu(state,True,False)
     r,n = args.role,args.step
     if state and state["role"] != r:
         fail("На этой машине уже выбрана роль "+state["role"])
@@ -632,6 +825,11 @@ echo
         fail("Требуется Ubuntu с Netplan и systemd")
     if not Path("/run/systemd/system").is_dir() or not sys.stdin.isatty() or os.getenv("SSH_CONNECTION") or os.getenv("SSH_TTY"):
         fail("Запускайте из локальной консоли VMware")
+    status = clone_status(Path("/"))
+    if status=="reboot":
+        fail("Сначала выполни sudo reboot после пункта 0.")
+    if status=="copy":
+        fail("Это копия отмеченной ВМ. Сначала выполни пункт 0.")
     if n == 11 and not Path("/usr/share/zoneinfo",args.zone).is_file():
         fail("Часовой пояс отсутствует")
     for dev in p:
@@ -674,6 +872,6 @@ if __name__ == "__main__":
         main()
     except (KeyboardInterrupt,EOFError):
         fail("\nВвод прерван.")
-    except (ValueError,KeyError,OSError) as exc:
+    except (ValueError,KeyError,OSError,subprocess.CalledProcessError) as exc:
         fail(f"Проверь данные и настройки ВМ: {exc}")
 
