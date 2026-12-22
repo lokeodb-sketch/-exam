@@ -9,18 +9,20 @@ import re
 import subprocess
 import sys
 
-ISP, H, B, F, S, C, R, W = ROLES = "isp hq-rtr br-rtr br-fw hq-srv hq-cli br-srv hq-sw".split()
+ISP, H, B, F, S, C, R = ROLES = "isp hq-rtr br-rtr br-fw hq-srv hq-cli br-srv".split()
 PORTS = dict(zip(ROLES, ["internet hq br", "isp trunk", "isp fw", "rtr srv",
-                         "lan", "lan", "lan", "trunk srv cli"]))
-STEPS = {1: ROLES[:-1], 2: [ISP], 3: [S,R,H,B], 4: [W,H], 5: [S,R],
-         6: [H,B], 7: [H,B,F], 8: [H,B], 9: [H,C], 10: [S], 11: ROLES[:-1]}
+                         "lan", "lan", "lan"]))
+STEPS = {1: ROLES, 2: [ISP], 3: [S,R,H,B], 4: [H,S,C], 5: [S,R],
+         6: [H,B], 7: [H,B,F], 8: [H,B], 9: [H,C], 10: [S], 11: ROLES}
+HQ_TAGS = {100:H,200:"gwC",999:"mgmt"}
+ACCESS = {S:100,C:200}
 DOMAIN = "au-team.irpo"
 SEGMENTS = [
     ("docker", "wanH", "172.16.1.0/28"),
     ("web", "wanB", "172.16.2.0/28"),
     (H, S, "192.168.10.0/27"),
     ("gwC", C, "192.168.20.0/28"),
-    ("mgmt", W, "192.168.30.0/29"),
+    ("mgmt", None, "192.168.30.0/29"),
     (B, "fw", "192.168.50.0/30"),
     (F, R, "192.168.40.0/28"),
     ("greH", "greB", "10.10.10.0/30"),
@@ -28,14 +30,14 @@ SEGMENTS = [
 LABEL = {"docker":"ISP к HQ-RTR (docker)", "web":"ISP к BR-RTR (web)",
          "wanH":"HQ-RTR к ISP", "wanB":"BR-RTR к ISP",
          H:"HQ-RTR, шлюз VLAN 100", "gwC":"HQ-RTR, шлюз VLAN 200",
-         "mgmt":"HQ-RTR, шлюз VLAN 999", W:"HQ-SW, VLAN 999",
+         "mgmt":"HQ-RTR, шлюз VLAN 999",
          B:"BR-RTR к BR-FW", "fw":"BR-FW к BR-RTR", F:"BR-FW, шлюз BR-SRV",
          S:"HQ-SRV (DNS)", C:"HQ-CLI", R:"BR-SRV",
          "greH":"GRE на HQ-RTR", "greB":"GRE на BR-RTR"}
 DNS_NAMES = (H,B,F,S,C,R,"docker","web")
 DEFAULTS = {key: IPv4Interface(f"{net[i]}/{net.prefixlen}")
             for a,b,subnet in SEGMENTS for net in [IPv4Network(subnet)]
-            for i,key in enumerate((a,b),1)}
+            for i,key in enumerate((a,b),1) if key is not None}
 PRIVATE = tuple(map(IPv4Network, ("10.0.0.0/8","172.16.0.0/12","192.168.0.0/16")))
 
 
@@ -71,8 +73,13 @@ systemctl is-active {name}
 
 
 def network(r, p, n, addr):
-    def link(dev, addr, gw=None):
-        out = f"    {dev}:\n      addresses: [{addr}]\n"
+    def link(dev, address, gw=None, tag=None, parent=None):
+        out = f"    {dev}:\n"
+        if tag is not None:
+            out += f"      id: {tag}\n      link: {parent}\n"
+        if address is None:
+            return out+"      dhcp4: true\n"
+        out += f"      addresses: [{address}]\n"
         if gw:
             out += f"""      routes:
         - to: default
@@ -81,6 +88,9 @@ def network(r, p, n, addr):
         addresses: [77.88.8.8]
 """
         return out
+    def trunk(dev):
+        return f"    {dev}:\n      dhcp4: false\n      dhcp6: false\n      link-local: []\n"
+
     renderer = "NetworkManager" if r == C else "networkd"
     y = f"network:\n  version: 2\n  renderer: {renderer}\n  ethernets:\n"
     if r == ISP:
@@ -91,11 +101,11 @@ def network(r, p, n, addr):
                                else ("wanB","wanH","web","greB"))
         y += link(p[0],addr[local],addr[gw].ip)
         if r == H:
-            y += f"    {p[1]}: {{}}\n"
+            y += trunk(p[1])
             if n >= 4:
                 y += "  vlans:\n"
-                for tag, key in [(100,H),(200,"gwC"),(999,"mgmt")]:
-                    y += f"    v{tag}:\n      id: {tag}\n      link: {p[1]}\n      addresses: [{addr[key]}]\n"
+                for tag,key in HQ_TAGS.items():
+                    y += link(f"v{tag}",addr[key],tag=tag,parent=p[1])
         else:
             y += link(p[1],addr[B])
         if n == 6:
@@ -109,24 +119,57 @@ def network(r, p, n, addr):
 """
     elif r == F:
         y += link(p[0],addr["fw"],addr[B].ip)+link(p[1],addr[F])
-    elif r == W:
-        y += "".join(f"    {dev}: {{}}\n" for dev in p)+"  vlans:\n"
-        for tag in [100,200,999]:
-            y += f"    v{tag}:\n      id: {tag}\n      link: {p[0]}\n"
-        y += f"""  bridges:
-    br100:
-      interfaces: [v100, {p[1]}]
-    br200:
-      interfaces: [v200, {p[2]}]
-    br999:
-      interfaces: [v999]
-      addresses: [{addr[W]}]
-"""
-    elif r == C and n == 9:
-        y += f"    {p[0]}:\n      dhcp4: true\n"
+    elif r in ACCESS and n >= 4:
+        tag = ACCESS[r]
+        y += trunk(p[0])+"  vlans:\n"
+        y += link(f"v{tag}",None if r == C and n == 9 else addr[r],
+                  addr[HQ_TAGS[tag]].ip,tag,p[0])
     else:
         y += link(p[0],addr[r],addr[{S:H,C:"gwC",R:F}[r]].ip)
     return y
+
+
+def check_vlans(r,p,n,addr):
+    if n < 4 or r not in (H,S,C):
+        return ""
+    parent = p[1] if r == H else p[0]
+    tags = HQ_TAGS if r == H else {ACCESS[r]:r}
+    checks = ""
+    for tag in tags:
+        checks += f"""ip -d link show dev v{tag}
+ip -br link show dev v{tag}
+detail=$(ip -o -d link show dev v{tag})
+if [[ "$detail" != *"v{tag}@{parent}:"* || "$detail" != *" id {tag} "* ]]; then
+    echo "Проверь тег VLAN {tag} и привязку к {parent}."
+    exit 1
+fi
+"""
+    attempts = 30 if n == 9 else 10
+    ready = [f'ip -o -4 addr show dev v{tag} | grep -F " inet {addr[key]} " >/dev/null'
+             for tag,key in tags.items()]
+    ready.append(f'[[ -z "$(ip -o -4 addr show dev {parent} scope global)" ]]')
+    if r in ACCESS:
+        tag = ACCESS[r]
+        gw = addr[HQ_TAGS[tag]].ip
+        ready.append(f'[[ "$(ip -4 route show default dev v{tag}) " == *"via {gw} "* ]]')
+    condition = " &&\n       ".join(ready)
+    hint = ("Проверь DHCP на HQ-RTR и MAC v200 из пункта 4." if n == 9 else
+            "Проверь привязку адаптеров и активные сетевые профили Ubuntu.")
+    return checks+f"""ready=no
+for ((i=0; i<{attempts}; i++)); do
+    if {condition}; then
+        ready=yes
+        break
+    fi
+    sleep 1
+done
+ip -br -4 addr
+ip -4 route
+if [[ "$ready" != yes ]]; then
+    echo "Настройки применены, но IPv4 или маршрут не совпадает. {hint}"
+    exit 1
+fi
+"""
 
 
 def configure_network(r,p,n,addr):
@@ -151,7 +194,7 @@ ip route
     if r in (ISP,H,B,F):
         out += put("/etc/sysctl.d/90-kim.conf","net.ipv4.ip_forward=1")
         out += "sysctl -p /etc/sysctl.d/90-kim.conf\n"
-    return out
+    return out+check_vlans(r,p,n,addr)
 
 
 def nat(r,wan,addr):
@@ -305,13 +348,13 @@ hostname -f
 
 TITLES = ["", "Имена и IPv4", "Интернет на ISP", "Пользователи",
           "VLAN", "SSH", "GRE", "OSPF", "NAT офисов", "DHCP", "DNS", "Часовой пояс"]
-WIRES = {ISP:["интернет","HQ-RTR","BR-RTR"], H:["ISP","HQ-SW (транк)"],
-         B:["ISP","BR-FW"], F:["BR-RTR","BR-SRV"], W:["HQ-RTR","HQ-SRV","HQ-CLI"],
-         S:["HQ-SW"], C:["HQ-SW"], R:["BR-FW"]}
+WIRES = {ISP:["интернет","HQ-RTR","BR-RTR"], H:["ISP","HQ-NET (VLAN 100, 200, 999)"],
+         B:["ISP","BR-FW"], F:["BR-RTR","BR-SRV"],
+         S:["HQ-NET (VLAN 100)"], C:["HQ-NET (VLAN 200)"], R:["BR-FW"]}
 FIELDS = {
     (ISP,1): ("docker","web"), (H,1): ("docker","wanH"), (B,1): ("web","wanB",B),
     (F,1): (B,"fw",F), (S,1): (H,S), (C,1): ("gwC",C), (R,1): (F,R),
-    (W,4): (W,), (H,4): (H,"gwC","mgmt"),
+    (H,4): (H,"gwC","mgmt"),
     (H,6): ("wanB","greH"), (B,6): ("wanH","greB"),
     (B,8): (F,), (H,9): (C,S), (S,10): (B,F,C,R,"docker","web"),
 }
@@ -427,7 +470,7 @@ def read_state():
 
 def write_state(r,n,p,known,port,mac,zone):
     data = dict(role=r,step=n,ports=p,ip={k:str(v) for k,v in known.items()},
-                port=port,mac=mac,zone=zone)
+                port=port,mac=mac,zone=zone,layout="hq-net")
     tmp = STATE.with_suffix(".tmp")
     tmp.write_text(json.dumps(data)+"\n",encoding="utf-8")
     tmp.chmod(0o600)
@@ -435,7 +478,8 @@ def write_state(r,n,p,known,port,mac,zone):
 
 
 def wizard(state):
-    print("\nКИМ 2027 · Enter оставляет значение в скобках. Ctrl+C — выход.")
+    print("\nКИМ 2027 · 7 ВМ · Общий сегмент HQ-NET")
+    print("Enter оставляет значение в скобках. Ctrl+C — выход.")
     if state:
         r = state["role"]
         print("Машина:",r.upper()," · последний выполненный пункт:",state["step"])
@@ -465,6 +509,14 @@ def wizard(state):
 
 def menu_options(args,state,known,port):
     r,n = args.role,args.step
+    if r in (H,S,C) and n in (1,4,9):
+        print("VMware: в HQ-NET подключи HQ-RTR (адаптер 2), HQ-SRV и HQ-CLI (адаптер 1).")
+        if n==4:
+            print("Порядок пункта 4: HQ-RTR → HQ-SRV (v100) → HQ-CLI (v200).")
+            if r in ACCESS:
+                print(f"Перенос IPv4 и шлюза на v{ACCESS[r]} поверх {args.ports[0]}.")
+        elif n==9:
+            print("Сначала настрой DHCP на HQ-RTR, затем получи адрес на HQ-CLI через v200.")
     known = addresses(r,n,known)
     if n == 5:
         while True:
@@ -474,7 +526,7 @@ def menu_options(args,state,known,port):
             except ValueError as exc:
                 print(exc)
     if n == 9 and r == H:
-        args.mac = ask("MAC с HQ-CLI (ip -br link)",state.get("mac") or "",
+        args.mac = ask("MAC с HQ-CLI (ip -br link show v200)",state.get("mac") or "",
                        lambda s:bool(re.fullmatch(r"(?:[a-fA-F0-9]{2}:){5}[a-fA-F0-9]{2}",s)))
     if n == 11:
         args.zone = ask("Часовой пояс",state.get("zone") or "Europe/Moscow")
@@ -513,6 +565,10 @@ def main():
     parser.add_argument("--apply",action="store_true")
     interactive = len(sys.argv)==1
     state = read_state()
+    if state and state.get("role") not in ROLES:
+        fail("Роль из прежней версии не используется. Выбери одну из семи ВМ нового стенда.")
+    if state.get("role") in ACCESS and state.get("step",0)>=4 and state.get("layout")!="hq-net":
+        fail("На этой ВМ уже применена прежняя схема VLAN. Верни снимок до пункта 4.")
     args = wizard(state) if interactive else parser.parse_args()
     r,n = args.role,args.step
     if state and state["role"] != r:
@@ -581,7 +637,7 @@ echo
     for dev in p:
         if not Path("/sys/class/net",dev,"device").exists():
             fail("Нет физического адаптера ВМ: "+dev)
-    if n != 1 and r != W and not state:
+    if n != 1 and not state:
         fail("Сначала выполните пункт 1")
     last = state.get("step",0)
     expected = [k for k in STEPS if r in STEPS[k] and k < n]
@@ -603,8 +659,8 @@ echo
     write_state(r,n,p or state["ports"],known,port,args.mac or state.get("mac"),
                 args.zone or state.get("zone"))
     print("Пункт выполнен на этой ВМ. Проверь результат по README.")
-    if n==1 and r==C:
-        print("Запиши MAC интерфейса",p[0],"для пункта 9 на HQ-RTR.")
+    if n==4 and r==C:
+        print("Запиши MAC интерфейса v200 для пункта 9 на HQ-RTR.")
     if n==5:
         print(f"Проверка с другой ВМ: ssh -p {port} sshuser@{known[r].ip}")
     later = [k for k in STEPS if k>n and r in STEPS[k]]
