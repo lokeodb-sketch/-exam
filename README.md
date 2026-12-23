@@ -38,6 +38,20 @@
 
 ```bash
 sudo apt update
+```
+
+<a name="cdrom"></a>
+**Если появилась красная строка с `file:/cdrom` и `Release`**, Ubuntu пытается использовать установочный диск как источник пакетов. Выполни на той же ВМ команду ниже. Если ошибки нет, пропусти её.
+
+```bash
+grep -rn cdrom /etc/apt/sources.list*
+```
+
+Команда только покажет файлы и строки, где встречается `cdrom`. Она ничего не меняет. Сохрани результат целиком, включая путь к файлу и номер строки. Не удаляй весь файл. После исправления источника повтори `sudo apt update`.
+
+**Когда обновление прошло без ошибок**, установи пакеты сервера.
+
+```bash
 sudo apt install -y frr iptables dnsmasq-base openssh-server dnsutils wget python3 iputils-ping netplan.io iproute2
 ```
 
@@ -94,6 +108,11 @@ sudo poweroff
 
 ```bash
 sudo apt update
+```
+
+Если видишь ошибку `file:/cdrom`, выполни [команду проверки из А1](#cdrom) на этой ВМ. После успешного обновления установи пакеты HQ-CLI.
+
+```bash
 sudo apt install -y network-manager dnsutils openssh-client wget python3 iputils-ping netplan.io iproute2
 ```
 
